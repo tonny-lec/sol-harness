@@ -266,6 +266,31 @@ test('CLI E2E: --contract-out inside repo succeeds without scope self-failure an
   assert.match(dirRes.stderr, /Failed to write contract/);
 });
 
+test('CLI E2E: --contract-out inside a .gitignored directory succeeds without Phase 3 failure', (t) => {
+  const ctx = createStubEnvRepo('clear');
+  t.after(ctx.cleanup);
+
+  fs.writeFileSync(path.join(ctx.repoDir, '.gitignore'), '.artifacts/\n', 'utf8');
+  execFileSync('git', ['-C', ctx.repoDir, 'add', '.gitignore']);
+  execFileSync('git', ['-C', ctx.repoDir, 'commit', '-m', 'ignore artifacts']);
+
+  const ignoredContract = path.join(ctx.repoDir, '.artifacts', 'contract.json');
+  const res = spawnSync(
+    process.execPath,
+    [BIN_PATH, '--cwd', ctx.repoDir, '--contract-out', ignoredContract, '--json', 'Export double(n) in src/math.js'],
+    {
+      env: { ...process.env, SOL_CODEX_BIN: ctx.stubBin, FAKE_CODEX_MODE: 'clear' },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /"overallPassed": true/);
+  assert.match(res.stdout, /"outOfScopeFiles": \[\]/);
+  assert.equal(fs.existsSync(ignoredContract), true);
+});
+
 test('parseCliArgs supports dash prompts via --prompt and -- delimiter', () => {
   const viaFlag = parseCliArgs(['--prompt', '- fix bug']);
   assert.equal(viaFlag.ok, true);

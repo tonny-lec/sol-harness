@@ -330,6 +330,24 @@ export function recordBaselineFile(baseline: GitBaseline, filePath: string): Git
     return baseline;
   }
 
+  const statusRes = spawnSync(
+    'git',
+    ['-C', baseline.repoRoot, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', repoRelPath],
+    {
+      encoding: 'buffer',
+      shell: false,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: MAX_CHECK_BUFFER,
+    },
+  );
+  if (statusRes.error || statusRes.status !== 0) {
+    return baseline;
+  }
+  const reportedPaths = parsePorcelainZ(statusRes.stdout);
+  if (!reportedPaths.includes(repoRelPath)) {
+    return baseline;
+  }
+
   const nextHashes = new Map(baseline.fileHashes);
   nextHashes.set(repoRelPath, hashFilePath(baseline.repoRoot, repoRelPath));
 
