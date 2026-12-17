@@ -253,3 +253,41 @@ test('runVerification tracks committed edits, renames, pre-existing suppressions
   assert.equal(corrupted.overallPassed, false);
   assert.equal(corrupted.checks.some((c) => c.status === 'failed' && c.name === 'git-diff-scope'), true);
 });
+
+test('runVerification strips CODEX_API_KEY and OPENAI_API_KEY before executing checks', (t) => {
+  const dir = makeTempRepo();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, 'test/a.test.js'),
+    [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "test('no api keys in verify env', () => {",
+      '  assert.equal(process.env.CODEX_API_KEY, undefined);',
+      '  assert.equal(process.env.OPENAI_API_KEY, undefined);',
+      '});',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync('git', ['-C', dir, 'add', 'test/a.test.js']);
+  execFileSync('git', ['-C', dir, 'commit', '-m', 'assert clean verify env']);
+
+  const baseline = captureGitBaseline(dir);
+  const report = runVerification({
+    cwd: dir,
+    env: {
+      ...process.env,
+      CODEX_API_KEY: 'dummy-verify-codex-key',
+      OPENAI_API_KEY: 'dummy-verify-openai-key',
+    },
+    baseline,
+    inScopeFiles: [],
+    noVerify: false,
+    explicitVerifyCommands: [],
+  });
+
+  assert.equal(report.overallPassed, true);
+  assert.equal(report.checks[0]?.status, 'passed');
+});

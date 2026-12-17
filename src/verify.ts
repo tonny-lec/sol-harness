@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { redactSecrets } from './auth.ts';
+import { redactSecrets, stripApiKeysFromEnv } from './auth.ts';
 import { isPlainObject } from './schema.ts';
 import type {
   Result,
@@ -649,12 +649,13 @@ function executeCheck(
   check: DiscoveredCheck,
   cwd: string,
   env: NodeJS.ProcessEnv,
+  redactEnv: NodeJS.ProcessEnv,
   timeoutMs: number,
 ): VerificationCheckResult {
   const startedAt = Date.now();
   const res = spawnSync(check.bin, [...check.args], {
     cwd,
-    env,
+    env: stripApiKeysFromEnv(env),
     encoding: 'utf8',
     shell: false,
     timeout: timeoutMs,
@@ -669,7 +670,7 @@ function executeCheck(
       command: check.command,
       durationMs,
       exitCode: res.status,
-      outputTail: redactSecrets(res.error.message, env),
+      outputTail: redactSecrets(res.error.message, redactEnv),
     };
   }
   if (res.status !== 0) {
@@ -680,7 +681,7 @@ function executeCheck(
       command: check.command,
       durationMs,
       exitCode: res.status,
-      outputTail: redactSecrets(combined.slice(-1000), env),
+      outputTail: redactSecrets(combined.slice(-1000), redactEnv),
     };
   }
   return {
@@ -695,6 +696,7 @@ function executeCheck(
 export function runVerification(options: {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly redactEnv?: NodeJS.ProcessEnv;
   readonly baseline: GitBaseline;
   readonly inScopeFiles: readonly string[];
   readonly noVerify: boolean;
@@ -770,8 +772,9 @@ export function runVerification(options: {
       });
     } else {
       const timeoutMs = options.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
+      const redactEnv = options.redactEnv ?? options.env;
       for (const target of targets) {
-        checks.push(executeCheck(target, options.cwd, options.env, timeoutMs));
+        checks.push(executeCheck(target, options.cwd, options.env, redactEnv, timeoutMs));
       }
     }
   }

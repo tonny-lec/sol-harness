@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatAuthLabel, redactSecrets, resolveAuth } from '../src/auth.ts';
+import {
+  formatAuthLabel,
+  redactSecrets,
+  resolveAuth,
+  stripApiKeysFromEnv,
+} from '../src/auth.ts';
 
 test('resolveAuth prioritizes CODEX_API_KEY over OPENAI_API_KEY', () => {
   const resolved = resolveAuth({
@@ -40,4 +45,24 @@ test('redactSecrets masks exact env keys with dots and underscore-prefixed synth
   assert.equal(redacted.includes('tailSecretPart'), false);
   assert.equal(redacted.includes(syntheticToken), false);
   assert.equal(redacted, 'err: [REDACTED] token_[REDACTED] val=[REDACTED] end');
+});
+
+test('stripApiKeysFromEnv and verifyEnv exclude API keys without mutating source env', () => {
+  const inputEnv: NodeJS.ProcessEnv = {
+    CODEX_API_KEY: 'dummy-codex-key-123456',
+    OPENAI_API_KEY: 'dummy-openai-key-123456',
+    PATH: '/usr/bin',
+  };
+
+  const stripped = stripApiKeysFromEnv(inputEnv);
+  assert.equal('CODEX_API_KEY' in stripped, false);
+  assert.equal('OPENAI_API_KEY' in stripped, false);
+  assert.equal(stripped['PATH'], '/usr/bin');
+  assert.equal(inputEnv['CODEX_API_KEY'], 'dummy-codex-key-123456');
+
+  const resolved = resolveAuth(inputEnv);
+  assert.equal(resolved.childEnv['CODEX_API_KEY'], 'dummy-codex-key-123456');
+  assert.equal('CODEX_API_KEY' in resolved.verifyEnv, false);
+  assert.equal('OPENAI_API_KEY' in resolved.verifyEnv, false);
+  assert.equal(resolved.verifyEnv['PATH'], '/usr/bin');
 });

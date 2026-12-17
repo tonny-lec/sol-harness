@@ -5,6 +5,7 @@ const SECRET_TOKEN_RE = /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/g;
 export interface ResolvedAuthContext {
   readonly auth: AuthResolution;
   readonly childEnv: NodeJS.ProcessEnv;
+  readonly verifyEnv: NodeJS.ProcessEnv;
 }
 
 function readNonEmpty(value: string | undefined): string | null {
@@ -13,13 +14,23 @@ function readNonEmpty(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/** Return a shallow copy of env with Codex/OpenAI API keys removed. */
+export function stripApiKeysFromEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...env };
+  delete cleanEnv['CODEX_API_KEY'];
+  delete cleanEnv['OPENAI_API_KEY'];
+  return cleanEnv;
+}
+
 /** Resolve API-key vs subscription fallback auth without mutating process.env. */
 export function resolveAuth(env: NodeJS.ProcessEnv): ResolvedAuthContext {
+  const verifyEnv = stripApiKeysFromEnv(env);
   const codexKey = readNonEmpty(env['CODEX_API_KEY']);
   if (codexKey !== null) {
     return {
       auth: { kind: 'api_key', source: 'CODEX_API_KEY' },
       childEnv: { ...env, CODEX_API_KEY: codexKey },
+      verifyEnv,
     };
   }
 
@@ -28,15 +39,14 @@ export function resolveAuth(env: NodeJS.ProcessEnv): ResolvedAuthContext {
     return {
       auth: { kind: 'api_key', source: 'OPENAI_API_KEY' },
       childEnv: { ...env, CODEX_API_KEY: openaiKey, OPENAI_API_KEY: openaiKey },
+      verifyEnv,
     };
   }
 
-  const cleanEnv: NodeJS.ProcessEnv = { ...env };
-  delete cleanEnv['CODEX_API_KEY'];
-  delete cleanEnv['OPENAI_API_KEY'];
   return {
     auth: { kind: 'subscription_fallback' },
-    childEnv: cleanEnv,
+    childEnv: verifyEnv,
+    verifyEnv,
   };
 }
 

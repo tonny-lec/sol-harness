@@ -347,11 +347,11 @@ export async function runCli(
   const artifactDir = path.join(os.tmpdir(), 'sol-harness', runId);
   fs.mkdirSync(artifactDir, { recursive: true });
 
-  const { auth, childEnv } = resolveAuth(env);
+  const { auth, childEnv, verifyEnv } = resolveAuth(env);
   const logger = createLogger({ runId, jsonMode: opts.json, env: childEnv });
-  const codexBin = findCodexBinary(childEnv);
+  const codexBin = findCodexBinary(verifyEnv);
 
-  const codexCheck = checkCodexAvailable({ codexBin, env: childEnv });
+  const codexCheck = checkCodexAvailable({ codexBin, env: verifyEnv });
   if (!codexCheck.ok) {
     logger.error('preflight.failed', codexCheck.error);
     return 1;
@@ -457,7 +457,8 @@ export async function runCli(
   logger.info('phase3.start', 'Running independent verification');
   const verification = runVerification({
     cwd: opts.cwd,
-    env: childEnv,
+    env: verifyEnv,
+    redactEnv: childEnv,
     baseline,
     inScopeFiles: contract.inScopeFiles,
     noVerify: opts.noVerify,

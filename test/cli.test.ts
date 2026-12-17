@@ -50,8 +50,23 @@ import path from 'node:path';
 
 const args = process.argv.slice(2);
 if (args.includes('--version')) {
+  if (
+    process.env.EXPECT_NO_API_KEYS === '1' &&
+    (process.env.CODEX_API_KEY !== undefined || process.env.OPENAI_API_KEY !== undefined)
+  ) {
+    process.stderr.write('Unexpected API key passed to codex --version\\n');
+    process.exit(1);
+  }
   process.stdout.write('codex-cli 0.177.4-stub\\n');
   process.exit(0);
+}
+
+if (
+  process.env.EXPECT_CODEX_KEY &&
+  process.env.CODEX_API_KEY !== process.env.EXPECT_CODEX_KEY
+) {
+  process.stderr.write('Expected CODEX_API_KEY missing during codex exec\\n');
+  process.exit(1);
 }
 
 const outIdx = args.indexOf('-o');
@@ -303,4 +318,47 @@ test('parseCliArgs supports dash prompts via --prompt and -- delimiter', () => {
   if (viaDoubleDash.ok && viaDoubleDash.value.kind === 'run') {
     assert.equal(viaDoubleDash.value.prompt, '--help');
   }
+});
+
+test('CLI E2E: dummy OPENAI_API_KEY reaches Codex execution but is excluded from Phase 3 npm test', (t) => {
+  const ctx = createStubEnvRepo('clear');
+  t.after(ctx.cleanup);
+
+  fs.appendFileSync(
+    path.join(ctx.repoDir, 'test/math.test.js'),
+    [
+      "test('phase 3 verify env has no API keys', () => {",
+      '  assert.equal(process.env.CODEX_API_KEY, undefined);',
+      '  assert.equal(process.env.OPENAI_API_KEY, undefined);',
+      '});',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync('git', ['-C', ctx.repoDir, 'add', 'test/math.test.js']);
+  execFileSync('git', ['-C', ctx.repoDir, 'commit', '-m', 'assert no api keys in test env']);
+
+  const dummyKey = 'dummy-openai-key-for-e2e-check';
+  const res = spawnSync(
+    process.execPath,
+    [BIN_PATH, '--cwd', ctx.repoDir, '--json', 'Export double(n) in src/math.js'],
+    {
+      env: {
+        ...process.env,
+        SOL_CODEX_BIN: ctx.stubBin,
+        FAKE_CODEX_MODE: 'clear',
+        OPENAI_API_KEY: dummyKey,
+        EXPECT_CODEX_KEY: dummyKey,
+        EXPECT_NO_API_KEYS: '1',
+      },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /auth=api_key \(OPENAI_API_KEY\)/);
+  assert.equal(res.stderr.includes(dummyKey), false);
+  assert.equal(res.stdout.includes(dummyKey), false);
+  assert.match(res.stdout, /"overallPassed": true/);
 });
