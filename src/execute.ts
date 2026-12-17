@@ -58,6 +58,7 @@ export async function runExecution(options: {
     `model_reasoning_effort=${JSON.stringify(options.effort)}`,
     '-c',
     `developer_instructions=${JSON.stringify(EXECUTION_DEV_INSTRUCTIONS)}`,
+    '--',
     prompt,
   ];
 

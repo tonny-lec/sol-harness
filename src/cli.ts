@@ -26,6 +26,7 @@ import {
 import {
   captureGitBaseline,
   parseVerifyCommand,
+  recordBaselineFile,
   runVerification,
   type DiscoveredCheck,
 } from './verify.ts';
@@ -95,6 +96,18 @@ function takeValue(argv: readonly string[], index: number, flag: string): Result
   return { ok: true, value: next };
 }
 
+function takeRawValue(
+  argv: readonly string[],
+  index: number,
+  flag: string,
+): Result<string, string> {
+  const next = argv[index + 1];
+  if (next === undefined) {
+    return { ok: false, error: `Missing value for ${flag}` };
+  }
+  return { ok: true, value: next };
+}
+
 /** Parse and validate CLI arguments without external dependencies. */
 export function parseCliArgs(
   argv: readonly string[],
@@ -148,7 +161,7 @@ export function parseCliArgs(
       continue;
     }
     if (arg === '--prompt') {
-      const val = takeValue(argv, i, arg);
+      const val = takeRawValue(argv, i, arg);
       if (!val.ok) return val;
       promptFlag = val.value;
       i += 1;
@@ -189,6 +202,10 @@ export function parseCliArgs(
       contractOut = path.resolve(defaultCwd, val.value);
       i += 1;
       continue;
+    }
+    if (arg === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
     }
     if (arg.startsWith('-')) {
       return { ok: false, error: `Unknown option: ${arg}` };
@@ -345,7 +362,7 @@ export async function runCli(
     `auth=${formatAuthLabel(auth)} codex=${codexCheck.value.version} cwd=${opts.cwd}`,
   );
 
-  const baseline = captureGitBaseline(opts.cwd);
+  let baseline = captureGitBaseline(opts.cwd);
   let totalUsage: TokenUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
   let contract: TaskContract;
   let gateKind: 'direct' | 'auto_pass' | 'ask_user' = 'direct';
@@ -384,6 +401,7 @@ export async function runCli(
       gate,
       intake: intakeRes.value.intake,
       acceptDefaults: opts.acceptDefaults,
+      env: childEnv,
     });
     if (!clarificationsRes.ok) {
       logger.error('gate.aborted', clarificationsRes.error);
@@ -399,8 +417,17 @@ export async function runCli(
   }
 
   const contractPath = opts.contractOut ?? path.join(artifactDir, 'contract.json');
-  fs.mkdirSync(path.dirname(contractPath), { recursive: true });
-  fs.writeFileSync(contractPath, `${JSON.stringify(contract, null, 2)}\n`, 'utf8');
+  try {
+    fs.mkdirSync(path.dirname(contractPath), { recursive: true });
+    fs.writeFileSync(contractPath, `${JSON.stringify(contract, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    logger.error('contract.write_failed', `Failed to write contract to ${contractPath}: ${msg}`);
+    return 2;
+  }
+  if (opts.contractOut !== null) {
+    baseline = recordBaselineFile(baseline, contractPath);
+  }
   logger.info('contract.saved', `TaskContract saved to ${contractPath}`);
 
   if (opts.dryRun) {

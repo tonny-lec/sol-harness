@@ -1,12 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { redactSecrets } from './auth.ts';
 import { isPlainObject } from './schema.ts';
 import type { Result, TokenUsage } from './types.ts';
 
 const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
 const KILL_GRACE_MS = 3_000;
-const DEFAULT_LOCAL_CODEX = '/Users/tonny/.local/bin/codex';
 
 export interface ParsedCodexJsonl {
   readonly threadId: string | null;
@@ -32,18 +33,36 @@ export interface CodexExecFailure {
   readonly parsed: ParsedCodexJsonl;
 }
 
+function isExecutable(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Resolve the codex CLI binary path, supporting SOL_CODEX_BIN for E2E testing. */
 export function findCodexBinary(env: NodeJS.ProcessEnv = process.env): string {
   const override = env['SOL_CODEX_BIN']?.trim();
   if (override !== undefined && override.length > 0) {
     return override;
   }
-  try {
-    fs.accessSync(DEFAULT_LOCAL_CODEX, fs.constants.X_OK);
-    return DEFAULT_LOCAL_CODEX;
-  } catch {
-    return 'codex';
+  const pathEnv = env['PATH'] ?? '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (dir.length === 0) continue;
+    const candidate = path.join(dir, 'codex');
+    if (isExecutable(candidate)) {
+      return candidate;
+    }
   }
+  const localFallback = path.join(os.homedir(), '.local', 'bin', 'codex');
+  if (isExecutable(localFallback)) {
+    return localFallback;
+  }
+  return 'codex';
 }
 
 /** Check whether the target codex binary is executable and return its version. */

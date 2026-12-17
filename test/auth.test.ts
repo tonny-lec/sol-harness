@@ -21,20 +21,23 @@ test('resolveAuth maps OPENAI_API_KEY into CODEX_API_KEY when CODEX_API_KEY is a
   assert.equal(resolved.childEnv['CODEX_API_KEY'], 'dummy-openai-key-123456');
 });
 
-test('resolveAuth falls back to subscription_fallback when no API keys exist', () => {
-  const resolved = resolveAuth({ PATH: '/usr/bin' });
+test('resolveAuth falls back to subscription_fallback and removes blank API keys from childEnv', () => {
+  const resolved = resolveAuth({ CODEX_API_KEY: '   ', OPENAI_API_KEY: '', PATH: '/usr/bin' });
   assert.deepEqual(resolved.auth, { kind: 'subscription_fallback' });
+  assert.equal('CODEX_API_KEY' in resolved.childEnv, false);
+  assert.equal('OPENAI_API_KEY' in resolved.childEnv, false);
   assert.equal(formatAuthLabel(resolved.auth), 'subscription_fallback (codex login)');
 });
 
-test('redactSecrets masks configured key values and sk-* patterns', () => {
+test('redactSecrets masks exact env keys with dots and underscore-prefixed synthetic tokens', () => {
+  const dottedKey = ['sk', '1234567890abcdef1234.tailSecretPart'].join('-');
   const env: NodeJS.ProcessEnv = {
-    OPENAI_API_KEY: 'custom-secret-value-12345',
+    OPENAI_API_KEY: dottedKey,
   };
   const syntheticToken = ['sk', 'proj', 'abcdefghijklmnop123'].join('-');
-  const input = `failed with key custom-secret-value-12345 and ${syntheticToken}`;
+  const input = `err: ${dottedKey} token_${syntheticToken} val=${syntheticToken} end`;
   const redacted = redactSecrets(input, env);
-  assert.equal(redacted.includes('custom-secret-value-12345'), false);
+  assert.equal(redacted.includes('tailSecretPart'), false);
   assert.equal(redacted.includes(syntheticToken), false);
-  assert.equal(redacted, 'failed with key [REDACTED] and [REDACTED]');
+  assert.equal(redacted, 'err: [REDACTED] token_[REDACTED] val=[REDACTED] end');
 });

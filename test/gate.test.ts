@@ -142,3 +142,33 @@ test('compileTaskContract strips intake-only noise and preserves domain constrai
   assert.match(prompt, /Order\? -> Decision: Before coupon/);
   assert.match(prompt, /Do not touch src\/logger\.js/);
 });
+
+test('collectClarifications redacts secrets from streamed prompt output', async () => {
+  const secretVal = 'custom-clarify-secret-9999';
+  const intake: IntakePayload = {
+    ...makeClearIntake(),
+    objective: `Handle ${secretVal}`,
+    material_assumptions: [`Use ${secretVal}`],
+    risk_flags: ['ambiguous_spec'],
+  };
+  const gate = evaluateGate(intake);
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let captured = '';
+  output.on('data', (chunk: Buffer) => {
+    captured += chunk.toString('utf8');
+  });
+  input.end('y\n');
+
+  const res = await collectClarifications({
+    gate,
+    intake,
+    acceptDefaults: false,
+    env: { OPENAI_API_KEY: secretVal },
+    input,
+    output,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(captured.includes(secretVal), false);
+  assert.equal(captured.includes('[REDACTED]'), true);
+});

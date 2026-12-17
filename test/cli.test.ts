@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseCliArgs } from '../src/cli.ts';
 
-const BIN_PATH = new URL('../bin/sol.ts', import.meta.url).pathname;
+const BIN_PATH = fileURLToPath(new URL('../bin/sol.ts', import.meta.url));
 
 function createStubEnvRepo(mode: 'clear' | 'ambiguous' | 'malformed'): {
   repoDir: string;
@@ -229,4 +231,51 @@ test('CLI E2E: malformed Intake JSON fails closed without running Phase 2', (t) 
 
   assert.notEqual(res.status, 0);
   assert.equal(fs.existsSync(ctx.markerFile), false);
+});
+
+test('CLI E2E: --contract-out inside repo succeeds without scope self-failure and directory target fails cleanly', (t) => {
+  const ctx = createStubEnvRepo('clear');
+  t.after(ctx.cleanup);
+
+  const inRepoContract = path.join(ctx.repoDir, 'contract.json');
+  const okRes = spawnSync(
+    process.execPath,
+    [BIN_PATH, '--cwd', ctx.repoDir, '--contract-out', inRepoContract, '--json', 'Export double(n) in src/math.js'],
+    {
+      env: { ...process.env, SOL_CODEX_BIN: ctx.stubBin, FAKE_CODEX_MODE: 'clear' },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.match(okRes.stdout, /"overallPassed": true/);
+  assert.match(okRes.stdout, /"outOfScopeFiles": \[\]/);
+  assert.equal(fs.existsSync(inRepoContract), true);
+
+  const dirRes = spawnSync(
+    process.execPath,
+    [BIN_PATH, '--cwd', ctx.repoDir, '--contract-out', ctx.repoDir, 'Export double(n)'],
+    {
+      env: { ...process.env, SOL_CODEX_BIN: ctx.stubBin, FAKE_CODEX_MODE: 'clear' },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+  assert.equal(dirRes.status, 2);
+  assert.match(dirRes.stderr, /Failed to write contract/);
+});
+
+test('parseCliArgs supports dash prompts via --prompt and -- delimiter', () => {
+  const viaFlag = parseCliArgs(['--prompt', '- fix bug']);
+  assert.equal(viaFlag.ok, true);
+  if (viaFlag.ok && viaFlag.value.kind === 'run') {
+    assert.equal(viaFlag.value.prompt, '- fix bug');
+  }
+
+  const viaDoubleDash = parseCliArgs(['--', '--help']);
+  assert.equal(viaDoubleDash.ok, true);
+  if (viaDoubleDash.ok && viaDoubleDash.value.kind === 'run') {
+    assert.equal(viaDoubleDash.value.prompt, '--help');
+  }
 });

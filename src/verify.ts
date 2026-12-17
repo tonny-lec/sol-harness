@@ -15,7 +15,7 @@ const GIT_TIMEOUT_MS = 10_000;
 const CHECK_TIMEOUT_MS = 120_000;
 const MAX_CHECK_BUFFER = 5 * 1024 * 1024;
 const MAX_FILE_SCAN_BYTES = 1024 * 1024;
-const SHELL_META_RE = /[;&|<>`$\n\r]/;
+const SHELL_META_RE = /[;&|<>`$\n\r\0]/;
 
 const SUPPRESSION_PATTERNS: readonly { readonly name: string; readonly regex: RegExp }[] = [
   { name: 'ts-ignore', regex: /@ts-ignore\b/ },
@@ -28,7 +28,11 @@ const SUPPRESSION_PATTERNS: readonly { readonly name: string; readonly regex: Re
 
 export interface GitBaseline {
   readonly isGitRepo: boolean;
+  readonly repoRoot: string | null;
+  readonly cwdCanonical: string;
+  readonly baselineHead: string | null;
   readonly fileHashes: ReadonlyMap<string, string>;
+  readonly baselineSuppressions: ReadonlyMap<string, ReadonlyMap<string, number>>;
 }
 
 export interface DiscoveredCheck {
@@ -38,166 +42,27 @@ export interface DiscoveredCheck {
   readonly args: readonly string[];
 }
 
-function hashFilePath(cwd: string, relPath: string): string {
-  const fullPath = path.resolve(cwd, relPath);
-  try {
-    const stat = fs.statSync(fullPath);
-    if (!stat.isFile()) return '<NON_FILE>';
-    const buf = fs.readFileSync(fullPath);
-    return crypto.createHash('sha256').update(buf).digest('hex');
-  } catch {
-    return '<MISSING>';
-  }
-}
-
-function parsePorcelainZ(buffer: Buffer): readonly string[] {
-  const text = buffer.toString('utf8');
-  const tokens = text.split('\0');
-  const paths: string[] = [];
-  let i = 0;
-  while (i < tokens.length) {
-    const entry = tokens[i];
-    i += 1;
-    if (entry === undefined || entry.length < 4) continue;
-    const statusX = entry[0] ?? ' ';
-    const statusY = entry[1] ?? ' ';
-    const filePath = entry.slice(3);
-    if (filePath.length > 0) {
-      paths.push(filePath);
-    }
-    if (statusX === 'R' || statusX === 'C' || statusY === 'R' || statusY === 'C') {
-      // Porcelain v1 -z emits a second NUL-terminated path for renames/copies.
-      i += 1;
-    }
-  }
-  return paths;
-}
-
-function readGitStatusPaths(cwd: string): Result<readonly string[], string> {
-  const res = spawnSync('git', ['-C', cwd, 'status', '--porcelain=v1', '-z'], {
-    encoding: 'buffer',
-    shell: false,
-    timeout: GIT_TIMEOUT_MS,
-    maxBuffer: MAX_CHECK_BUFFER,
-  });
-  if (res.error) {
-    return { ok: false, error: res.error.message };
-  }
-  if (res.status !== 0) {
-    const msg = res.stderr ? res.stderr.toString('utf8').trim() : 'git status failed';
-    return { ok: false, error: msg };
-  }
-  return { ok: true, value: parsePorcelainZ(res.stdout) };
-}
-
-/** Capture pre-execution git dirty/untracked file hashes so pre-existing work is preserved. */
-export function captureGitBaseline(cwd: string): GitBaseline {
-  const probe = spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], {
-    encoding: 'utf8',
-    shell: false,
-    timeout: GIT_TIMEOUT_MS,
-  });
-  if (probe.status !== 0 || probe.stdout.trim() !== 'true') {
-    return { isGitRepo: false, fileHashes: new Map() };
-  }
-
-  const statusRes = readGitStatusPaths(cwd);
-  if (!statusRes.ok) {
-    return { isGitRepo: false, fileHashes: new Map() };
-  }
-
-  const hashes = new Map<string, string>();
-  for (const relPath of statusRes.value) {
-    hashes.set(relPath, hashFilePath(cwd, relPath));
-  }
-  return { isGitRepo: true, fileHashes: hashes };
-}
-
-/** Separate files modified by this run from pre-existing dirty/untracked files. */
-export function computeRunDelta(
-  cwd: string,
-  baseline: GitBaseline,
-): { readonly changedByRun: readonly string[]; readonly preExistingUnchanged: readonly string[] } {
-  if (!baseline.isGitRepo) {
-    return { changedByRun: [], preExistingUnchanged: [] };
-  }
-
-  const currentRes = readGitStatusPaths(cwd);
-  if (!currentRes.ok) {
-    return { changedByRun: [], preExistingUnchanged: [...baseline.fileHashes.keys()] };
-  }
-
-  const changedByRun: string[] = [];
-  const preExistingUnchanged: string[] = [];
-  const seen = new Set<string>();
-
-  for (const relPath of currentRes.value) {
-    seen.add(relPath);
-    const prevHash = baseline.fileHashes.get(relPath);
-    const currHash = hashFilePath(cwd, relPath);
-    if (prevHash === undefined || prevHash !== currHash) {
-      changedByRun.push(relPath);
-    } else {
-      preExistingUnchanged.push(relPath);
-    }
-  }
-
-  for (const prevPath of baseline.fileHashes.keys()) {
-    if (!seen.has(prevPath)) {
-      changedByRun.push(prevPath);
-    }
-  }
-
-  return { changedByRun, preExistingUnchanged };
-}
-
-function normalizeScopeEntry(raw: string): string {
-  return raw
-    .trim()
-    .replace(/\s+\([^)]*\)$/, '')
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '');
-}
-
-/** Identify changed files outside the declared Intake in-scope files. */
-export function findOutOfScopeFiles(
-  changedByRun: readonly string[],
-  inScopeFiles: readonly string[],
-): readonly string[] {
-  const normalizedScope = inScopeFiles.map(normalizeScopeEntry).filter((s) => s.length > 0);
-  if (normalizedScope.length === 0) {
-    return [];
-  }
-
-  const outOfScope: string[] = [];
-  for (const changed of changedByRun) {
-    const normChanged = normalizeScopeEntry(changed);
-    const matched = normalizedScope.some((scope) =>
-      scope.endsWith('/') ? normChanged.startsWith(scope) : normChanged === scope,
-    );
-    if (!matched) {
-      outOfScope.push(changed);
-    }
-  }
-  return outOfScope;
-}
-
-function findSuppressionsInLine(
-  file: string,
-  line: number,
-  text: string,
-  out: SuppressionFinding[],
-): void {
-  for (const entry of SUPPRESSION_PATTERNS) {
-    if (entry.regex.test(text)) {
-      out.push({ file, line, pattern: entry.name, text: text.trim().slice(0, 160) });
-    }
-  }
-}
-
 export interface SuppressionScanResult {
   readonly findings: readonly SuppressionFinding[];
   readonly unreadableFiles: readonly { readonly file: string; readonly reason: string }[];
+}
+
+export interface RunDelta {
+  readonly changedRepoPaths: readonly string[];
+  readonly changedByRun: readonly string[];
+  readonly preExistingUnchanged: readonly string[];
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function toPosixPath(p: string): string {
+  return p.replace(/\\/g, '/');
 }
 
 function isEnoentError(error: unknown): boolean {
@@ -231,51 +96,458 @@ function readRegularTextFileIfPresent(fullPath: string): Result<string | null, s
   }
 }
 
-/** Scan only newly added lines (or new untracked files) in changedByRun for suppression directives. */
-export function scanNewSuppressions(
-  cwd: string,
-  changedByRun: readonly string[],
-): SuppressionScanResult {
-  const findings: SuppressionFinding[] = [];
-  const unreadableFiles: { readonly file: string; readonly reason: string }[] = [];
+function hashFilePath(repoRoot: string, repoRelPath: string): string {
+  const fullPath = path.resolve(repoRoot, repoRelPath);
+  try {
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) return '<NON_FILE>';
+    const buf = fs.readFileSync(fullPath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return '<MISSING>';
+  }
+}
 
-  for (const relPath of changedByRun) {
-    const diffRes = spawnSync('git', ['-C', cwd, 'diff', '--unified=0', '--', relPath], {
-      encoding: 'utf8',
+function parsePorcelainZ(buffer: Buffer): readonly string[] {
+  const text = buffer.toString('utf8');
+  const tokens = text.split('\0');
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const entry = tokens[i];
+    i += 1;
+    if (entry === undefined || entry.length < 4) continue;
+    const statusX = entry[0] ?? ' ';
+    const statusY = entry[1] ?? ' ';
+    const filePath = entry.slice(3);
+    if (filePath.length > 0) {
+      paths.push(toPosixPath(filePath));
+    }
+    if (statusX === 'R' || statusX === 'C' || statusY === 'R' || statusY === 'C') {
+      // Porcelain v1 -z emits a second NUL-terminated path for renames/copies.
+      const origPath = tokens[i];
+      if (origPath !== undefined && origPath.length > 0) {
+        paths.push(toPosixPath(origPath));
+      }
+      i += 1;
+    }
+  }
+  return paths;
+}
+
+function parseNulPathList(buffer: Buffer): readonly string[] {
+  return buffer
+    .toString('utf8')
+    .split('\0')
+    .map((item) => toPosixPath(item.trim()))
+    .filter((item) => item.length > 0);
+}
+
+function readGitStatusPaths(repoRoot: string): Result<readonly string[], string> {
+  const res = spawnSync(
+    'git',
+    ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+    {
+      encoding: 'buffer',
       shell: false,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: MAX_CHECK_BUFFER,
-    });
+    },
+  );
+  if (res.error) {
+    return { ok: false, error: res.error.message };
+  }
+  if (res.status !== 0) {
+    const msg = res.stderr ? res.stderr.toString('utf8').trim() : 'git status failed';
+    return { ok: false, error: msg };
+  }
+  return { ok: true, value: parsePorcelainZ(res.stdout) };
+}
 
-    if (diffRes.status === 0 && diffRes.stdout.trim().length > 0) {
-      let currentLine = 0;
-      for (const rawLine of diffRes.stdout.split('\n')) {
-        const hunkMatch = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
-        if (hunkMatch && hunkMatch[1] !== undefined) {
-          currentLine = Number.parseInt(hunkMatch[1], 10);
-          continue;
-        }
-        if (rawLine.startsWith('+++')) continue;
-        if (rawLine.startsWith('+')) {
-          findSuppressionsInLine(relPath, currentLine, rawLine.slice(1), findings);
-          currentLine += 1;
-        }
-      }
-      continue;
+function readGitHead(repoRoot: string): Result<string | null, string> {
+  const res = spawnSync('git', ['-C', repoRoot, 'rev-parse', '--verify', 'HEAD'], {
+    encoding: 'utf8',
+    shell: false,
+    timeout: GIT_TIMEOUT_MS,
+  });
+  if (res.error) {
+    return { ok: false, error: res.error.message };
+  }
+  if (res.status === 0) {
+    const sha = res.stdout.trim();
+    return { ok: true, value: sha.length > 0 ? sha : null };
+  }
+  const stderr = res.stderr.trim();
+  if (
+    stderr.includes('Needed a single revision') ||
+    stderr.includes('not a valid object name') ||
+    stderr.includes('fatal: bad revision')
+  ) {
+    return { ok: true, value: null };
+  }
+  return { ok: false, error: stderr || `git rev-parse HEAD failed with ${String(res.status)}` };
+}
+
+function readCommittedChangedPaths(
+  repoRoot: string,
+  baselineHead: string | null,
+  currentHead: string | null,
+): Result<readonly string[], string> {
+  if (currentHead === null) {
+    if (baselineHead !== null) {
+      return { ok: false, error: 'Repository HEAD disappeared during execution' };
     }
+    return { ok: true, value: [] };
+  }
+  if (baselineHead === currentHead) {
+    return { ok: true, value: [] };
+  }
 
-    const fileRes = readRegularTextFileIfPresent(path.resolve(cwd, relPath));
+  const args =
+    baselineHead !== null
+      ? ['-C', repoRoot, 'diff', '--name-only', '--no-renames', '-z', `${baselineHead}..${currentHead}`]
+      : [
+          '-C',
+          repoRoot,
+          'diff-tree',
+          '--no-commit-id',
+          '--name-only',
+          '--no-renames',
+          '-r',
+          '-z',
+          '--root',
+          currentHead,
+        ];
+
+  const res = spawnSync('git', args, {
+    encoding: 'buffer',
+    shell: false,
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: MAX_CHECK_BUFFER,
+  });
+  if (res.error) {
+    return { ok: false, error: res.error.message };
+  }
+  if (res.status !== 0) {
+    const msg = res.stderr ? res.stderr.toString('utf8').trim() : 'git diff failed';
+    return { ok: false, error: msg };
+  }
+  return { ok: true, value: parseNulPathList(res.stdout) };
+}
+
+function suppressionKey(pattern: string, trimmedLine: string): string {
+  return `${pattern}\0${trimmedLine}`;
+}
+
+function countSuppressionsInText(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim().slice(0, 160);
+    for (const entry of SUPPRESSION_PATTERNS) {
+      if (entry.regex.test(rawLine)) {
+        const key = suppressionKey(entry.name, trimmed);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
+function toDisplayPath(repoRoot: string, cwdCanonical: string, repoRelPath: string): string {
+  const abs = path.resolve(repoRoot, repoRelPath);
+  const relFromCwd = toPosixPath(path.relative(cwdCanonical, abs));
+  if (relFromCwd.length > 0 && !relFromCwd.startsWith('..') && !path.isAbsolute(relFromCwd)) {
+    return relFromCwd;
+  }
+  return repoRelPath;
+}
+
+/** Capture pre-execution git dirty/untracked file hashes and suppression baselines. */
+export function captureGitBaseline(cwd: string): GitBaseline {
+  const cwdCanonical = safeRealpath(cwd);
+  const probe = spawnSync('git', ['-C', cwdCanonical, 'rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+    shell: false,
+    timeout: GIT_TIMEOUT_MS,
+  });
+  if (probe.status !== 0 || probe.stdout.trim().length === 0) {
+    return {
+      isGitRepo: false,
+      repoRoot: null,
+      cwdCanonical,
+      baselineHead: null,
+      fileHashes: new Map(),
+      baselineSuppressions: new Map(),
+    };
+  }
+
+  const repoRoot = safeRealpath(probe.stdout.trim());
+  const headRes = readGitHead(repoRoot);
+  const statusRes = readGitStatusPaths(repoRoot);
+  if (!headRes.ok || !statusRes.ok) {
+    return {
+      isGitRepo: false,
+      repoRoot: null,
+      cwdCanonical,
+      baselineHead: null,
+      fileHashes: new Map(),
+      baselineSuppressions: new Map(),
+    };
+  }
+
+  const hashes = new Map<string, string>();
+  const baselineSuppressions = new Map<string, ReadonlyMap<string, number>>();
+  for (const repoRelPath of statusRes.value) {
+    hashes.set(repoRelPath, hashFilePath(repoRoot, repoRelPath));
+    const fileRes = readRegularTextFileIfPresent(path.resolve(repoRoot, repoRelPath));
+    if (fileRes.ok && fileRes.value !== null) {
+      baselineSuppressions.set(repoRelPath, countSuppressionsInText(fileRes.value));
+    }
+  }
+
+  return {
+    isGitRepo: true,
+    repoRoot,
+    cwdCanonical,
+    baselineHead: headRes.value,
+    fileHashes: hashes,
+    baselineSuppressions,
+  };
+}
+
+/** Record an externally written file (such as --contract-out) into the pre-run baseline. */
+export function recordBaselineFile(baseline: GitBaseline, filePath: string): GitBaseline {
+  if (!baseline.isGitRepo || baseline.repoRoot === null) {
+    return baseline;
+  }
+  const canonical = safeRealpath(filePath);
+  const repoRelPath = toPosixPath(path.relative(baseline.repoRoot, canonical));
+  if (
+    repoRelPath.length === 0 ||
+    repoRelPath.startsWith('..') ||
+    path.isAbsolute(repoRelPath)
+  ) {
+    return baseline;
+  }
+
+  const nextHashes = new Map(baseline.fileHashes);
+  nextHashes.set(repoRelPath, hashFilePath(baseline.repoRoot, repoRelPath));
+
+  const nextSuppressions = new Map(baseline.baselineSuppressions);
+  const fileRes = readRegularTextFileIfPresent(canonical);
+  if (fileRes.ok && fileRes.value !== null) {
+    nextSuppressions.set(repoRelPath, countSuppressionsInText(fileRes.value));
+  }
+
+  return {
+    ...baseline,
+    fileHashes: nextHashes,
+    baselineSuppressions: nextSuppressions,
+  };
+}
+
+/** Separate files modified or committed during this run from pre-existing dirty/untracked files. */
+export function computeRunDelta(baseline: GitBaseline): Result<RunDelta, string> {
+  if (!baseline.isGitRepo || baseline.repoRoot === null) {
+    return {
+      ok: true,
+      value: { changedRepoPaths: [], changedByRun: [], preExistingUnchanged: [] },
+    };
+  }
+
+  const currentRes = readGitStatusPaths(baseline.repoRoot);
+  if (!currentRes.ok) {
+    return { ok: false, error: `Phase 3 git status failed: ${currentRes.error}` };
+  }
+
+  const currentHeadRes = readGitHead(baseline.repoRoot);
+  if (!currentHeadRes.ok) {
+    return { ok: false, error: `Phase 3 git HEAD check failed: ${currentHeadRes.error}` };
+  }
+
+  const committedRes = readCommittedChangedPaths(
+    baseline.repoRoot,
+    baseline.baselineHead,
+    currentHeadRes.value,
+  );
+  if (!committedRes.ok) {
+    return { ok: false, error: `Phase 3 git diff failed: ${committedRes.error}` };
+  }
+
+  const changedRepoSet = new Set<string>(committedRes.value);
+  const preExistingRepoPaths: string[] = [];
+  const seenStatus = new Set<string>();
+
+  for (const repoRelPath of currentRes.value) {
+    seenStatus.add(repoRelPath);
+    const prevHash = baseline.fileHashes.get(repoRelPath);
+    const currHash = hashFilePath(baseline.repoRoot, repoRelPath);
+    if (prevHash === undefined || prevHash !== currHash) {
+      changedRepoSet.add(repoRelPath);
+    } else if (!changedRepoSet.has(repoRelPath)) {
+      preExistingRepoPaths.push(repoRelPath);
+    }
+  }
+
+  for (const prevPath of baseline.fileHashes.keys()) {
+    if (!seenStatus.has(prevPath)) {
+      changedRepoSet.add(prevPath);
+    }
+  }
+
+  const changedRepoPaths = [...changedRepoSet];
+  const { repoRoot, cwdCanonical } = baseline;
+  return {
+    ok: true,
+    value: {
+      changedRepoPaths,
+      changedByRun: changedRepoPaths.map((p) => toDisplayPath(repoRoot, cwdCanonical, p)),
+      preExistingUnchanged: preExistingRepoPaths.map((p) =>
+        toDisplayPath(repoRoot, cwdCanonical, p),
+      ),
+    },
+  };
+}
+
+function normalizeScopeEntry(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s+\([^)]*\)$/, '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '');
+}
+
+function resolveScopeCandidates(
+  rawScope: string,
+  repoRoot: string | null,
+  cwdCanonical: string,
+): readonly string[] {
+  const cleaned = normalizeScopeEntry(rawScope);
+  if (cleaned.length === 0) return [];
+  if (repoRoot === null) return [cleaned];
+
+  const isDir = cleaned.endsWith('/');
+  const candidates = new Set<string>();
+  const resolvedFromCwd = path.resolve(cwdCanonical, cleaned);
+  let relFromRoot = toPosixPath(path.relative(repoRoot, resolvedFromCwd));
+  if (isDir && relFromRoot.length > 0 && !relFromRoot.endsWith('/')) {
+    relFromRoot = `${relFromRoot}/`;
+  }
+  if (relFromRoot.length > 0 && !relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot)) {
+    candidates.add(relFromRoot);
+  }
+
+  const cwdRelFromRoot = toPosixPath(path.relative(repoRoot, cwdCanonical));
+  if (
+    cwdRelFromRoot.length > 0 &&
+    !cwdRelFromRoot.startsWith('..') &&
+    (cleaned === cwdRelFromRoot || cleaned.startsWith(`${cwdRelFromRoot}/`))
+  ) {
+    candidates.add(cleaned);
+  }
+
+  return [...candidates];
+}
+
+/** Identify changed files outside the declared Intake in-scope files. */
+export function findOutOfScopeFiles(
+  changedRepoPaths: readonly string[],
+  inScopeFiles: readonly string[],
+  repoRoot: string | null = null,
+  cwdCanonical: string = process.cwd(),
+): readonly string[] {
+  const normalizedScope: string[] = [];
+  for (const entry of inScopeFiles) {
+    for (const candidate of resolveScopeCandidates(entry, repoRoot, cwdCanonical)) {
+      normalizedScope.push(candidate);
+    }
+  }
+  if (normalizedScope.length === 0) {
+    return [];
+  }
+
+  const outOfScope: string[] = [];
+  for (const changed of changedRepoPaths) {
+    const normChanged = normalizeScopeEntry(changed);
+    const matched = normalizedScope.some((scope) =>
+      scope.endsWith('/') ? normChanged.startsWith(scope) : normChanged === scope,
+    );
+    if (!matched) {
+      outOfScope.push(
+        repoRoot !== null ? toDisplayPath(repoRoot, cwdCanonical, changed) : changed,
+      );
+    }
+  }
+  return outOfScope;
+}
+
+function readBaselineBlobSuppressions(
+  repoRoot: string,
+  baselineHead: string | null,
+  repoRelPath: string,
+): Map<string, number> {
+  if (baselineHead === null) {
+    return new Map();
+  }
+  const res = spawnSync('git', ['-C', repoRoot, 'show', `${baselineHead}:${repoRelPath}`], {
+    encoding: 'utf8',
+    shell: false,
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: MAX_CHECK_BUFFER,
+  });
+  if (res.status !== 0) {
+    return new Map();
+  }
+  return countSuppressionsInText(res.stdout);
+}
+
+/** Scan changed files for suppression directives added during this run. */
+export function scanNewSuppressions(
+  baseline: GitBaseline,
+  changedRepoPaths: readonly string[],
+): SuppressionScanResult {
+  const findings: SuppressionFinding[] = [];
+  const unreadableFiles: { readonly file: string; readonly reason: string }[] = [];
+  if (baseline.repoRoot === null) {
+    return { findings, unreadableFiles };
+  }
+
+  const { repoRoot, cwdCanonical } = baseline;
+
+  for (const repoRelPath of changedRepoPaths) {
+    const displayPath = toDisplayPath(repoRoot, cwdCanonical, repoRelPath);
+    const fileRes = readRegularTextFileIfPresent(path.resolve(repoRoot, repoRelPath));
     if (!fileRes.ok) {
-      unreadableFiles.push({ file: relPath, reason: fileRes.error });
+      unreadableFiles.push({ file: displayPath, reason: fileRes.error });
       continue;
     }
     if (fileRes.value === null) continue;
 
+    const preCaptured = baseline.baselineSuppressions.get(repoRelPath);
+    const remainingBaseline =
+      preCaptured !== undefined
+        ? new Map(preCaptured)
+        : readBaselineBlobSuppressions(repoRoot, baseline.baselineHead, repoRelPath);
+
     const lines = fileRes.value.split('\n');
     for (let i = 0; i < lines.length; i += 1) {
       const lineText = lines[i];
-      if (lineText !== undefined) {
-        findSuppressionsInLine(relPath, i + 1, lineText, findings);
+      if (lineText === undefined) continue;
+      const trimmed = lineText.trim().slice(0, 160);
+      for (const entry of SUPPRESSION_PATTERNS) {
+        if (!entry.regex.test(lineText)) continue;
+        const key = suppressionKey(entry.name, trimmed);
+        const baselineCount = remainingBaseline.get(key) ?? 0;
+        if (baselineCount > 0) {
+          remainingBaseline.set(key, baselineCount - 1);
+        } else {
+          findings.push({
+            file: displayPath,
+            line: i + 1,
+            pattern: entry.name,
+            text: trimmed,
+          });
+        }
       }
     }
   }
@@ -285,15 +557,15 @@ export function scanNewSuppressions(
 
 /** Parse a user-supplied `--verify` command into binary + argv without invoking a shell. */
 export function parseVerifyCommand(raw: string): Result<DiscoveredCheck, string> {
+  if (SHELL_META_RE.test(raw)) {
+    return {
+      ok: false,
+      error: '--verify command contains disallowed shell metacharacters or control bytes',
+    };
+  }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return { ok: false, error: '--verify command cannot be empty' };
-  }
-  if (SHELL_META_RE.test(trimmed)) {
-    return {
-      ok: false,
-      error: `--verify command contains disallowed shell metacharacters: ${trimmed}`,
-    };
   }
   const parts = trimmed.split(/\s+/);
   const bin = parts[0];
@@ -411,13 +683,6 @@ export function runVerification(options: {
   readonly explicitVerifyCommands: readonly DiscoveredCheck[];
   readonly checkTimeoutMs?: number;
 }): VerificationReport {
-  const delta = computeRunDelta(options.cwd, options.baseline);
-  const outOfScopeFiles = findOutOfScopeFiles(delta.changedByRun, options.inScopeFiles);
-  const suppressionScan = options.baseline.isGitRepo
-    ? scanNewSuppressions(options.cwd, delta.changedByRun)
-    : { findings: [], unreadableFiles: [] };
-  const newSuppressions = suppressionScan.findings;
-
   const checks: VerificationCheckResult[] = [];
   if (!options.baseline.isGitRepo) {
     checks.push({
@@ -426,12 +691,45 @@ export function runVerification(options: {
       reason: 'Target directory is not a git worktree',
     });
   }
-  for (const item of suppressionScan.unreadableFiles) {
+
+  const deltaRes = computeRunDelta(options.baseline);
+  let changedByRun: readonly string[] = [];
+  let preExistingUnchanged: readonly string[] = [];
+  let outOfScopeFiles: readonly string[] = [];
+  let newSuppressions: readonly SuppressionFinding[] = [];
+
+  if (!deltaRes.ok) {
     checks.push({
-      status: 'unavailable',
-      name: `suppression-scan:${item.file}`,
-      reason: item.reason,
+      status: 'failed',
+      name: 'git-diff-scope',
+      command: 'git status / git diff',
+      durationMs: 0,
+      exitCode: null,
+      outputTail: deltaRes.error,
     });
+  } else {
+    changedByRun = deltaRes.value.changedByRun;
+    preExistingUnchanged = deltaRes.value.preExistingUnchanged;
+    outOfScopeFiles = findOutOfScopeFiles(
+      deltaRes.value.changedRepoPaths,
+      options.inScopeFiles,
+      options.baseline.repoRoot,
+      options.baseline.cwdCanonical,
+    );
+    if (options.baseline.isGitRepo) {
+      const suppressionScan = scanNewSuppressions(
+        options.baseline,
+        deltaRes.value.changedRepoPaths,
+      );
+      newSuppressions = suppressionScan.findings;
+      for (const item of suppressionScan.unreadableFiles) {
+        checks.push({
+          status: 'unavailable',
+          name: `suppression-scan:${item.file}`,
+          reason: item.reason,
+        });
+      }
+    }
   }
 
   if (options.noVerify) {
@@ -466,8 +764,8 @@ export function runVerification(options: {
 
   return {
     baselineDirtyCount: options.baseline.fileHashes.size,
-    changedByRun: delta.changedByRun,
-    preExistingUnchanged: delta.preExistingUnchanged,
+    changedByRun,
+    preExistingUnchanged,
     outOfScopeFiles,
     newSuppressions,
     checks,

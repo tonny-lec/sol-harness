@@ -1,6 +1,6 @@
 import type { AuthResolution } from './types.ts';
 
-const SECRET_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{16,}\b/g;
+const SECRET_TOKEN_RE = /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/g;
 
 export interface ResolvedAuthContext {
   readonly auth: AuthResolution;
@@ -31,9 +31,12 @@ export function resolveAuth(env: NodeJS.ProcessEnv): ResolvedAuthContext {
     };
   }
 
+  const cleanEnv: NodeJS.ProcessEnv = { ...env };
+  delete cleanEnv['CODEX_API_KEY'];
+  delete cleanEnv['OPENAI_API_KEY'];
   return {
     auth: { kind: 'subscription_fallback' },
-    childEnv: { ...env },
+    childEnv: cleanEnv,
   };
 }
 
@@ -53,7 +56,7 @@ export function formatAuthLabel(auth: AuthResolution): string {
 
 /** Scrub exact configured secret values and sk-* token patterns from output text. */
 export function redactSecrets(text: string, env?: NodeJS.ProcessEnv): string {
-  let out = text.replace(SECRET_TOKEN_RE, '[REDACTED]');
+  let out = text;
   if (env) {
     for (const key of ['CODEX_API_KEY', 'OPENAI_API_KEY'] as const) {
       const raw = readNonEmpty(env[key]);
@@ -62,5 +65,5 @@ export function redactSecrets(text: string, env?: NodeJS.ProcessEnv): string {
       }
     }
   }
-  return out;
+  return out.replace(SECRET_TOKEN_RE, '[REDACTED]');
 }

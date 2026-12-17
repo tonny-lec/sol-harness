@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { redactSecrets } from './auth.ts';
 import { runCodexExec } from './codex.ts';
 import { parseIntakeJson } from './schema.ts';
 import {
@@ -16,7 +18,9 @@ import {
   type UnresolvedDecision,
 } from './types.ts';
 
-export const INTAKE_SCHEMA_PATH = new URL('../schemas/intake.schema.json', import.meta.url).pathname;
+export const INTAKE_SCHEMA_PATH = fileURLToPath(
+  new URL('../schemas/intake.schema.json', import.meta.url),
+);
 
 export const INTAKE_DEV_INSTRUCTIONS = [
   'You are in the Stage 1 Intent Intake phase (strictly read-only).',
@@ -71,6 +75,7 @@ export async function runIntake(options: {
     `model_reasoning_effort=${JSON.stringify(options.effort)}`,
     '-c',
     `developer_instructions=${JSON.stringify(INTAKE_DEV_INSTRUCTIONS)}`,
+    '--',
     options.prompt,
   ];
 
@@ -220,6 +225,7 @@ export async function collectClarifications(options: {
   readonly gate: GateDecision;
   readonly intake: IntakePayload;
   readonly acceptDefaults: boolean;
+  readonly env?: NodeJS.ProcessEnv;
   readonly input?: NodeJS.ReadableStream;
   readonly output?: NodeJS.WritableStream;
   readonly isTty?: boolean;
@@ -261,23 +267,26 @@ export async function collectClarifications(options: {
   }
 
   const out = options.output ?? process.stderr;
+  const writeRedacted = (text: string): void => {
+    out.write(redactSecrets(text, options.env));
+  };
   const reader = createLineReader(options.input ?? process.stdin, out);
 
   try {
-    out.write(`\n[sol] Clarification needed (${gate.reason})\n`);
-    out.write(`[sol] Objective: ${intake.objective}\n`);
+    writeRedacted(`\n[sol] Clarification needed (${gate.reason})\n`);
+    writeRedacted(`[sol] Objective: ${intake.objective}\n`);
     const answers: ClarificationAnswer[] = [];
 
     if (gate.decisions.length > 0) {
       for (let i = 0; i < gate.decisions.length; i += 1) {
         const d = gate.decisions[i];
         if (!d) continue;
-        out.write(`\nQ${i + 1}: ${d.question}\n`);
-        out.write(`  Why: ${d.why_it_matters}\n`);
+        writeRedacted(`\nQ${i + 1}: ${d.question}\n`);
+        writeRedacted(`  Why: ${d.why_it_matters}\n`);
         for (let j = 0; j < d.options.length; j += 1) {
-          out.write(`  ${j + 1}) ${d.options[j]}\n`);
+          writeRedacted(`  ${j + 1}) ${d.options[j]}\n`);
         }
-        out.write(`  Default [Enter]: ${d.recommended_default}\n`);
+        writeRedacted(`  Default [Enter]: ${d.recommended_default}\n`);
         const raw = await reader.ask('  Choice (number, text, or Enter for default): ');
         if (raw === null) {
           return { ok: false, error: 'Input stream closed before clarification completed.' };
@@ -290,9 +299,9 @@ export async function collectClarifications(options: {
       return { ok: true, value: answers };
     }
 
-    out.write('\nAssumptions to confirm:\n');
+    writeRedacted('\nAssumptions to confirm:\n');
     for (const assumption of intake.material_assumptions) {
-      out.write(`  - ${assumption}\n`);
+      writeRedacted(`  - ${assumption}\n`);
     }
     const confirm = await reader.ask('Proceed with these assumptions? [Y/n]: ');
     if (confirm === null) {
