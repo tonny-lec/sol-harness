@@ -1,0 +1,21 @@
+{
+  "name": "sol-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal outer/inner harness CLI for reliable daily software development with gpt-6.2-sol",
+  "bin": {
+    "sol": "./bin/sol.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
